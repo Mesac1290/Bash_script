@@ -1,0 +1,155 @@
+#!/bin/bash
+
+# Функция для отображения справки
+show_help() {
+    cat << EOF
+Использование: $0 [ОПЦИИ] <директория> [место_сохранения]
+
+Опции:
+    -h      Показать эту справку
+    -v      Подробный режим (verbose)
+    -f      Принудительное создание бэкапа (без проверок)
+
+Описание:
+    Скрипт для создания резервных копий директорий.
+    Автоматически удаляет бэкапы старше 7 дней.
+
+Примеры:
+    $0 ~/Documents
+    $0 ~/Projects /mnt/backup
+    $0 -v ~/Pictures
+EOF
+}
+
+# Обработка опций командной строки
+VERBOSE=0
+FORCE=0
+while getopts "hvf" opt; do
+    case $opt in
+        h)
+            show_help
+            exit 0
+            ;;
+        v)
+            VERBOSE=1
+            ;;
+        f)
+            FORCE=1
+            ;;
+        \?)
+            echo "Неизвестная опция. Используйте -h для справки."
+            exit 1
+            ;;
+    esac
+done
+
+# Сдвигаем аргументы
+shift $((OPTIND-1))
+
+# Проверка аргументов
+SOURCE_DIR="$1"
+DEST_DIR="${2:-$HOME/backups}"
+
+if [ -z "$SOURCE_DIR" ]; then
+    echo "Ошибка: Укажите директорию для бэкапа"
+    show_help
+    exit 1
+fi
+
+# Проверка существования исходной директории
+if [ ! -d "$SOURCE_DIR" ]; then
+    echo "Ошибка: Директория $SOURCE_DIR не существует"
+    exit 1
+fi
+
+# Создание директории для бэкапов
+mkdir -p "$DEST_DIR"
+
+# Функция проверки свежего бэкапа
+check_recent_backup() {
+    local backup_path="$1"
+    local hours=1
+    local current_time=$(date +%s)
+    
+    local latest_backup=$(ls -t "$backup_path"/backup_*.tar.gz 2>/dev/null | head -n1)
+    
+    if [ -n "$latest_backup" ] && [ $FORCE -eq 0 ]; then
+        local file_time=$(stat -c %Y "$latest_backup" 2>/dev/null || stat -f %m "$latest_backup" 2>/dev/null)
+        local time_diff=$(( (current_time - file_time) / 3600 ))
+        
+        if [ $time_diff -lt $hours ]; then
+            echo "Предупреждение: Бэкап уже создавался менее $hours часа назад!"
+            echo "Последний бэкап: $(basename "$latest_backup")"
+            echo "Хотите продолжить? (y/n)"
+            read answer
+            if [ "$answer" != "y" ]; then
+                echo "Операция отменена"
+                exit 0
+            fi
+        fi
+    fi
+}
+
+# Функция очистки старых бэкапов
+cleanup_old_backups() {
+    local backup_path="$1"
+    local days=7
+    
+    echo "Проверка бэкапов старше $days дней..."
+    local old_count=$(find "$backup_path" -name "backup_*.tar.gz" -type f -mtime +$days | wc -l)
+    find "$backup_path" -name "backup_*.tar.gz" -type f -mtime +$days -delete
+    
+    if [ $old_count -gt 0 ]; then
+        echo "Удалено старых бэкапов: $old_count"
+    fi
+}
+
+# Основная логика
+echo "=== Скрипт резервного копирования ==="
+echo "Исходная директория: $SOURCE_DIR"
+echo "Директория для бэкапов: $DEST_DIR"
+
+# Проверяем свежий бэкап
+check_recent_backup "$DEST_DIR"
+
+# Очищаем старые бэкапы
+cleanup_old_backups "$DEST_DIR"
+
+# Создаем имя файла с датой
+BACKUP_FILE="backup_$(date +%Y%m%d_%H%M%S).tar.gz"
+BACKUP_PATH="$DEST_DIR/$BACKUP_FILE"
+
+# Проверка свободного места
+AVAILABLE_SPACE=$(df "$SOURCE_DIR" | awk 'NR==2 {print $4}')
+SOURCE_SIZE=$(du -sk "$SOURCE_DIR" | cut -f1)
+
+if [ $VERBOSE -eq 1 ]; then
+    echo "Свободно места: $((AVAILABLE_SPACE / 1024)) MB"
+    echo "Размер источника: $((SOURCE_SIZE / 1024)) MB"
+fi
+
+if [ $SOURCE_SIZE -gt $AVAILABLE_SPACE ] && [ $FORCE -eq 0 ]; then
+    echo "Ошибка: Недостаточно места для создания бэкапа!"
+    exit 1
+fi
+
+# Создание архива
+echo "Создание архива: $BACKUP_FILE"
+tar -czf "$BACKUP_PATH" -C "$(dirname "$SOURCE_DIR")" "$(basename "$SOURCE_DIR")" 2>/dev/null
+
+if [ $? -eq 0 ]; then
+    echo "✓ Бэкап успешно создан"
+    
+    # Подсчет файлов в архиве
+    FILE_COUNT=$(tar -tzf "$BACKUP_PATH" 2>/dev/null | wc -l)
+    BACKUP_SIZE=$(du -h "$BACKUP_PATH" | cut -f1)
+    
+    echo "  Файлов в архиве: $FILE_COUNT"
+    echo "  Размер архива: $BACKUP_SIZE"
+    echo "  Полный путь: $BACKUP_PATH"
+else
+    echo "✗ Ошибка при создании архива"
+    exit 1
+fi
+
+echo "=== Готово: $(date) ==="
